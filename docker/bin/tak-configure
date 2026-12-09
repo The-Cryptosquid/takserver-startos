@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Seed and patch TAK Server's CoreConfig.xml for StartOS.
+
+Runs before every start. Seeds /opt/tak/conf from upstream's defaults on first
+start, then sets only the values the package owns (database connection, key
+and trust stores, CRL, user file location, certificate enrollment) and leaves
+everything an admin changes in TAK's web UI alone.
+
+Environment: DB_PASSWORD, KEYSTORE_PASS, CA_PASS.
+"""
+import os
+import shutil
+import sys
+
+from lxml import etree
+
+TAK = '/opt/tak'
+CONF = f'{TAK}/conf'
+CORE = f'{CONF}/CoreConfig.xml'
+FILES = f'{TAK}/certs/files'
+NS = 'http://bbn.com/marti/xml/config'
+N = {'t': NS}
+
+# Ports this package does not publish: federation (8444, 9000/9001) is out of
+# scope, and the plaintext inputs would bypass client certificates.
+DROP_CONNECTORS = {'8444'}
+
+
+def q(tag):
+    return f'{{{NS}}}{tag}'
+
+
+def env(name):
+    value = os.environ.get(name)
+    if not value:
+        sys.exit(f'tak-configure: {name} is not set')
+    return value
+
+
+def child(parent, tag, before=()):
+    """Return parent's <tag>, creating it ahead of the first of `before`."""
+    el = parent.find(f't:{tag}', N)
+    if el is not None:
+        return el
+    el = etree.Element(q(tag))
+    for name in before:
+        anchor = parent.find(f't:{name}', N)
+        if anchor is not None:
+            anchor.addprevious(el)
+            return el
+    parent.append(el)
+    return el
+
+
+def main():
+    db_password = env('DB_PASSWORD')
+    keystore_pass = env('KEYSTORE_PASS')
+    ca_pass = env('CA_PASS')
+
+    # Retention policy files the web UI reads and writes.
+    if not os.path.exists(f'{CONF}/retention'):
+        shutil.copytree(f'{TAK}/conf.dist/retention', f'{CONF}/retention')
+
+    if not os.path.exists(CORE):
+        shutil.copy(f'{TAK}/CoreConfig.example.xml', CORE)
+        print('Created CoreConfig.xml from upstream defaults')
+
+    tree = etree.parse(CORE, etree.XMLParser(remove_blank_text=False))
+    root = tree.getroot()
+
+    network = root.find('t:network', N)
+    for connector in network.findall('t:connector', N):
+        if connector.get('port') in DROP_CONNECTORS:
+            network.remove(connector)
+        elif connector.get('port') == '8443':
+            connector.set('crlFile', f'{FILES}/ca.crl')
+
+    auth_file = root.find('t:auth/t:File', N)
+    auth_file.set('location', f'{CONF}/UserAuthenticationFile.xml')
+
+    connection = root.find('t:repository/t:connection', N)
+    connection.set('url', 'jdbc:postgresql://127.0.0.1:5432/cot')
+    connection.set('username', 'martiuser')
+    connection.set('password', db_password)
+
+    security = child(root, 'security')
+    tls = child(security, 'tls')
+    tls.set('context', 'TLSv1.2')
+    tls.set('keymanager', 'SunX509')
+    tls.set('keystore', 'JKS')
+    tls.set('keystoreFile', f'{FILES}/takserver.jks')
+    tls.set('keystorePass', keystore_pass)
+    tls.set('truststore', 'JKS')
+    tls.set('truststoreFile', f'{FILES}/truststore-root.jks')
+    tls.set('truststorePass', keystore_pass)
+    for crl in tls.findall('t:crl', N):
+        tls.remove(crl)
+    crl = etree.SubElement(tls, q('crl'))
+    crl.set('_name', 'TAK Server CA')
+    crl.set('crlFile', f'{FILES}/ca.crl')
+
+    # Certificate enrollment: users sign in with a password on port 8446 and
+    # TAK Server issues them a client certificate from the package's CA.
+    signing = root.find('t:certificateSigning', N)
+    if signing is None:
+        signing = etree.Element(q('certificateSigning'))
+        anchor = root.find('t:logging', N)
+        if anchor is None:
+            anchor = security
+        anchor.addprevious(signing)
+        names = etree.SubElement(
+            etree.SubElement(signing, q('certificateConfig')), q('nameEntries')
+        )
+        for rdn, value in (('O', 'TAK'), ('OU', 'StartOS')):
+            entry = etree.SubElement(names, q('nameEntry'))
+            entry.set('name', rdn)
+            entry.set('value', value)
+    signing.set('CA', 'TAKServer')
+    ca_config = signing.find('t:TAKServerCAConfig', N)
+    if ca_config is None:
+        ca_config = etree.Element(q('TAKServerCAConfig'))
+        signing.find('t:certificateConfig', N).addnext(ca_config)
+        ca_config.set('validityDays', '365')
+        ca_config.set('signatureAlg', 'SHA256WithRSA')
+    ca_config.set('keystore', 'JKS')
+    ca_config.set('keystoreFile', f'{FILES}/ca-signing.jks')
+    ca_config.set('keystorePass', ca_pass)
+
+    tmp = CORE + '.startos'
+    tree.write(tmp, xml_declaration=True, encoding='UTF-8', standalone=True)
+    os.replace(tmp, CORE)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,203 @@
+#!/bin/bash
+# The package's certificate authority for TAK Server. Replaces upstream's
+# interactive makeRootCa.sh/makeCert.sh, which name the server certificate
+# after a single host.
+#
+#   tak-pki init                   create the CA once; refresh the CRL
+#   tak-pki server NAME...         (re)issue the server cert for these names/IPs
+#   tak-pki client NAME P12PASS    issue a client cert, revoking NAME's older ones
+#   tak-pki revoke NAME            revoke every certificate issued to NAME
+#
+# Environment: CA_PASS (CA key and signing keystore), KEYSTORE_PASS (server
+# key and trust stores).
+set -euo pipefail
+
+FILES=/opt/tak/certs/files
+# Password of the CA-only truststore handed to clients. It holds no secret.
+CLIENT_TRUST_PASS=atakatak
+SUBJ_BASE="/O=TAK/OU=StartOS"
+
+cd "$FILES"
+: "${CA_PASS:?CA_PASS is not set}"
+
+write_ca_config() {
+  cat > ca.cnf <<EOF
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir              = $FILES
+database         = \$dir/index.txt
+new_certs_dir    = \$dir/issued
+certificate      = \$dir/ca.pem
+private_key      = \$dir/ca.key
+crlnumber        = \$dir/crlnumber
+rand_serial      = yes
+default_md       = sha256
+default_days     = 730
+default_crl_days = 3650
+unique_subject   = no
+copy_extensions  = none
+policy           = policy_any
+
+[ policy_any ]
+commonName             = supplied
+organizationName       = optional
+organizationalUnitName = optional
+
+[ client_ext ]
+basicConstraints = critical,CA:FALSE
+keyUsage         = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = critical,clientAuth
+EOF
+}
+
+gencrl() {
+  openssl ca -config ca.cnf -gencrl -passin env:CA_PASS -out ca.crl.tmp 2>/dev/null
+  mv ca.crl.tmp ca.crl
+}
+
+cmd_init() {
+  : "${KEYSTORE_PASS:?KEYSTORE_PASS is not set}"
+  mkdir -p issued clients
+  write_ca_config
+  [ -f index.txt ] || touch index.txt
+  [ -f crlnumber ] || echo 1000 > crlnumber
+
+  if [ ! -f ca.pem ]; then
+    echo "Creating the TAK Server certificate authority"
+    local suffix
+    suffix=$(openssl rand -hex 3)
+    openssl req -x509 -new -newkey rsa:4096 -sha256 -days 7300 \
+      -keyout ca.key -passout env:CA_PASS -out ca.pem \
+      -subj "${SUBJ_BASE}/CN=TAK Server CA ${suffix}" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,cRLSign,keyCertSign" 2>/dev/null
+    chmod 600 ca.key
+    rm -f truststore-root.jks ca-signing.jks truststore-client.p12
+  fi
+
+  if [ ! -f truststore-root.jks ]; then
+    keytool -importcert -noprompt -alias tak-ca -file ca.pem \
+      -keystore truststore-root.jks -storetype JKS -storepass "$KEYSTORE_PASS" >/dev/null
+  fi
+
+  # TAK Server's messaging process will not start without a federation
+  # truststore, even with federation off. It holds only this CA.
+  if [ ! -f fed-truststore.jks ]; then
+    keytool -importcert -noprompt -alias tak-ca -file ca.pem \
+      -keystore fed-truststore.jks -storetype JKS -storepass "$KEYSTORE_PASS" >/dev/null
+  fi
+
+  # The keystore TAK Server signs enrollment requests with.
+  if [ ! -f ca-signing.jks ]; then
+    openssl pkcs12 -export -in ca.pem -inkey ca.key -passin env:CA_PASS \
+      -name tak-ca -out ca-signing.p12 -passout env:CA_PASS
+    keytool -importkeystore -noprompt -srckeystore ca-signing.p12 -srcstoretype PKCS12 \
+      -srcstorepass "$CA_PASS" -destkeystore ca-signing.jks -deststoretype JKS \
+      -deststorepass "$CA_PASS" -destkeypass "$CA_PASS" -alias tak-ca >/dev/null
+    rm -f ca-signing.p12
+  fi
+
+  if [ ! -f truststore-client.p12 ]; then
+    openssl x509 -in ca.pem -addtrust clientAuth -addtrust serverAuth \
+      -setalias tak-ca -out ca-trusted.pem
+    openssl pkcs12 -export -legacy -nokeys -in ca-trusted.pem \
+      -out truststore-client.p12 -passout pass:"$CLIENT_TRUST_PASS"
+  fi
+
+  gencrl
+}
+
+cmd_server() {
+  : "${KEYSTORE_PASS:?KEYSTORE_PASS is not set}"
+  local names=("$@") san="" ip=0 dns=0 n
+  [ ${#names[@]} -gt 0 ] || { echo "tak-pki server: no names given" >&2; exit 2; }
+  for n in "${names[@]}"; do
+    if [[ "$n" =~ ^[0-9.]+$ || "$n" == *:* ]]; then
+      san+="${san:+,}IP:${n}"; ip=$((ip + 1))
+    else
+      san+="${san:+,}DNS:${n}"; dns=$((dns + 1))
+    fi
+  done
+
+  if [ -f takserver.jks ] && [ -f takserver.san ] && [ "$(cat takserver.san)" = "$san" ]; then
+    echo "Server certificate is current"
+    return
+  fi
+
+  echo "Issuing the server certificate for: $san"
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -keyout takserver.key \
+    -out takserver.csr -subj "${SUBJ_BASE}/CN=takserver" 2>/dev/null
+  printf '%s\n' \
+    "basicConstraints=critical,CA:FALSE" \
+    "keyUsage=critical,digitalSignature,keyEncipherment" \
+    "extendedKeyUsage=critical,serverAuth,clientAuth" \
+    "subjectAltName=${san}" > takserver.ext
+  openssl x509 -req -sha256 -days 730 -in takserver.csr -CA ca.pem -CAkey ca.key \
+    -passin env:CA_PASS -set_serial "0x$(openssl rand -hex 16)" \
+    -extfile takserver.ext -out takserver.pem 2>/dev/null
+  cat ca.pem >> takserver.pem
+  openssl pkcs12 -export -in takserver.pem -inkey takserver.key -name takserver \
+    -out takserver.p12 -passout env:KEYSTORE_PASS
+  rm -f takserver.jks.tmp
+  keytool -importkeystore -noprompt -srckeystore takserver.p12 -srcstoretype PKCS12 \
+    -srcstorepass "$KEYSTORE_PASS" -destkeystore takserver.jks.tmp -deststoretype JKS \
+    -deststorepass "$KEYSTORE_PASS" -destkeypass "$KEYSTORE_PASS" -alias takserver >/dev/null
+  mv takserver.jks.tmp takserver.jks
+  rm -f takserver.csr takserver.ext takserver.p12
+  chmod 600 takserver.key
+  echo "$san" > takserver.san
+}
+
+revoke_name() {
+  local name="$1" serial count=0
+  while read -r serial; do
+    openssl ca -config ca.cnf -passin env:CA_PASS -revoke "issued/${serial}.pem" >/dev/null 2>&1
+    count=$((count + 1))
+  # openssl ca writes the subject CN first (/CN=name/O=...), so match the CN
+  # followed by the next RDN or the end.
+  done < <(awk -F'\t' -v s="/CN=${name}" '
+    $1 == "V" && (index($6, s "/") > 0 ||
+      (length($6) >= length(s) && substr($6, length($6) - length(s) + 1) == s)) { print $4 }' index.txt)
+  echo "$count"
+}
+
+cmd_client() {
+  local name="$1" p12pass="$2" revoked
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid user name" >&2; exit 2; }
+  write_ca_config
+  revoked=$(revoke_name "$name")
+  if [ "$revoked" -gt 0 ]; then
+    echo "Revoked ${revoked} earlier certificate(s) for ${name}"
+  fi
+
+  local tmp
+  tmp=$(mktemp -d)
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -keyout "$tmp/key.pem" \
+    -out "$tmp/req.csr" -subj "${SUBJ_BASE}/CN=${name}" 2>/dev/null
+  openssl ca -batch -config ca.cnf -passin env:CA_PASS -extensions client_ext \
+    -in "$tmp/req.csr" -out "$tmp/cert.pem" -notext 2>/dev/null
+  cp "$tmp/cert.pem" "clients/${name}.pem"
+  openssl pkcs12 -export -legacy -in "$tmp/cert.pem" -inkey "$tmp/key.pem" -certfile ca.pem \
+    -name "$name" -out "clients/${name}.p12" -passout pass:"$p12pass"
+  rm -rf "$tmp"
+  gencrl
+}
+
+cmd_revoke() {
+  local name="$1" revoked
+  write_ca_config
+  revoked=$(revoke_name "$name")
+  rm -f "clients/${name}.pem" "clients/${name}.p12"
+  gencrl
+  echo "Revoked ${revoked} certificate(s) for ${name}"
+}
+
+case "${1:-}" in
+  init) cmd_init ;;
+  server) shift; cmd_server "$@" ;;
+  client) cmd_client "$2" "$3" ;;
+  revoke) cmd_revoke "$2" ;;
+  *) echo "usage: tak-pki init|server NAME...|client NAME P12PASS|revoke NAME" >&2; exit 2 ;;
+esac

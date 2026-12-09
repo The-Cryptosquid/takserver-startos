@@ -1,0 +1,4 @@
+[submodule "takserver"]
+	path = takserver
+	url = https://github.com/TAK-Product-Center/Server.git
+	shallow = true

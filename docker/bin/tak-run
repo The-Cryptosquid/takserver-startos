@@ -1,0 +1,34 @@
+#!/bin/sh
+# Runs one TAK Server process: config, messaging or api, or a TAK CLI jar
+# (usermanager, schemamanager) with upstream's JVM environment.
+set -e
+cd /opt/tak
+. /opt/tak/startos-env.sh
+export IGNITE_HOME=/opt/tak
+
+case "$1" in
+  config)
+    exec java -Xmx"${TAK_HEAP_MB:-192}"m -Dspring.profiles.active=config,consolelog \
+      -Dkeystore.pkcs12.legacy -jar takserver.war
+    ;;
+  messaging)
+    exec java -Xmx"${TAK_HEAP_MB:-384}"m -Dspring.profiles.active=messaging,consolelog \
+      -jar takserver.war
+    ;;
+  api)
+    exec java -Xmx"${TAK_HEAP_MB:-512}"m -Dspring.profiles.active=api,consolelog \
+      -Dkeystore.pkcs12.legacy -jar takserver.war
+    ;;
+  usermanager)
+    shift
+    exec java -Xmx256m -jar utils/UserManager.jar "$@"
+    ;;
+  schemamanager)
+    shift
+    exec java -Xmx256m -jar db-utils/SchemaManager.jar "$@"
+    ;;
+  *)
+    echo "usage: tak-run config|messaging|api|usermanager ARGS|schemamanager ARGS" >&2
+    exit 2
+    ;;
+esac

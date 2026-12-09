@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Upstream sizes Ignite's off-heap cache and thread pools from the host's
+     RAM and CPU count. Fixed here so TAK Server's footprint does not depend
+     on the size of the StartOS server it runs on. -->
+<TAKIgniteConfiguration xmlns="http://bbn.com/marti/xml/config"
+    cacheOffHeapInitialSizeBytes="67108864"
+    cacheOffHeapMaxSizeBytes="134217728"
+    ignitePoolSize="4"/>

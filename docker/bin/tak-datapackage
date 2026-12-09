@@ -1,0 +1,62 @@
+#!/bin/bash
+# Builds an ATAK / iTAK / WinTAK connection data package for one user.
+#
+#   tak-datapackage NAME HOST PORT P12PASS LABEL OUT.zip
+#
+# The package holds the CA truststore, the user's client certificate and a
+# preference file pointing the app at HOST:PORT over TLS.
+set -euo pipefail
+
+name="$1" host="$2" port="$3" p12pass="$4" label="$5" out="$6"
+FILES=/opt/tak/certs/files
+
+[[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid user name" >&2; exit 2; }
+[[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "invalid host" >&2; exit 2; }
+[[ "$port" =~ ^[0-9]+$ ]] || { echo "invalid port" >&2; exit 2; }
+[[ "$label" =~ ^[A-Za-z0-9\ ._()-]+$ ]] || { echo "invalid label" >&2; exit 2; }
+[[ "$p12pass" =~ ^[A-Za-z0-9]+$ ]] || { echo "invalid password" >&2; exit 2; }
+[ -f "$FILES/clients/${name}.p12" ] || { echo "no certificate for ${name}" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/MANIFEST" "$tmp/certs"
+
+cp "$FILES/truststore-client.p12" "$tmp/certs/truststore-root.p12"
+cp "$FILES/clients/${name}.p12" "$tmp/certs/${name}.p12"
+
+cat > "$tmp/certs/server.pref" <<EOF
+<?xml version='1.0' standalone='yes'?>
+<preferences>
+  <preference version="1" name="cot_streams">
+    <entry key="count" class="class java.lang.Integer">1</entry>
+    <entry key="description0" class="class java.lang.String">${label}</entry>
+    <entry key="enabled0" class="class java.lang.Boolean">true</entry>
+    <entry key="connectString0" class="class java.lang.String">${host}:${port}:ssl</entry>
+  </preference>
+  <preference version="1" name="com.atakmap.app_preferences">
+    <entry key="displayServerConnectionWidget" class="class java.lang.Boolean">true</entry>
+    <entry key="caLocation" class="class java.lang.String">cert/truststore-root.p12</entry>
+    <entry key="caPassword" class="class java.lang.String">atakatak</entry>
+    <entry key="clientPassword" class="class java.lang.String">${p12pass}</entry>
+    <entry key="certificateLocation" class="class java.lang.String">cert/${name}.p12</entry>
+  </preference>
+</preferences>
+EOF
+
+cat > "$tmp/MANIFEST/manifest.xml" <<EOF
+<MissionPackageManifest version="2">
+  <Configuration>
+    <Parameter name="uid" value="$(cat /proc/sys/kernel/random/uuid)"/>
+    <Parameter name="name" value="${label} - ${name}"/>
+    <Parameter name="onReceiveDelete" value="true"/>
+  </Configuration>
+  <Contents>
+    <Content ignore="false" zipEntry="certs/server.pref"/>
+    <Content ignore="false" zipEntry="certs/truststore-root.p12"/>
+    <Content ignore="false" zipEntry="certs/${name}.p12"/>
+  </Contents>
+</MissionPackageManifest>
+EOF
+
+rm -f "$out"
+(cd "$tmp" && zip -q -r "$out" MANIFEST certs)
