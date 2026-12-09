@@ -22,6 +22,7 @@
 - [Health Checks](#health-checks)
 - [Backups and Restore](#backups-and-restore)
 - [Limitations and Differences](#limitations-and-differences)
+- [Package Signing](#package-signing)
 - [Quick Reference for AI Consumers](#quick-reference-for-ai-consumers)
 
 ## Image and Container Runtime
@@ -139,6 +140,10 @@ The database is backed up as a `pg_dump` (PostgreSQL data files are not portable
 - No Quick Connect: the enrollment port uses the package CA, not a publicly trusted certificate, so a TAK app must import the CA (the connection package or **Download CA Certificate**) before it can enroll with a password.
 - The browser warns about the Web Admin's certificate until the CA is trusted.
 - WebTAK is not part of the open-source build.
+
+## Package Signing
+
+Builds of this package that I publish on the Cryptosquid Registry are signed with my StartOS package signing key (Ed25519). The key, with a signature of it by my Cryptosquid GPG key and instructions to verify it, is at [The-Cryptosquid/The-Cryptosquid](https://github.com/The-Cryptosquid/The-Cryptosquid#startos-package-signing-key).
 
 ---
 
