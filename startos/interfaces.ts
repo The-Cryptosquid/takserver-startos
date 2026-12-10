@@ -19,6 +19,7 @@ export const setInterfaces = sdk.setupInterfaces(async ({ effects }) => {
 
   const streamingOrigin = await multi.bindPort(streamingPort, {
     protocol: null,
+    transport: ['tcp'],
     addSsl: null,
     preferredExternalPort: streamingPort,
     secure: { ssl: true },

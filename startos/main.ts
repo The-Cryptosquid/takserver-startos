@@ -63,7 +63,7 @@ export const main = sdk.setupMain(async ({ effects }) => {
     effects,
     { imageId: 'postgis' },
     sdk.Mounts.of().mountVolume({
-      volumeId: 'db',
+      volume: sdk.volumes.db,
       subpath: null,
       mountpoint: '/var/lib/postgresql',
       readonly: false,

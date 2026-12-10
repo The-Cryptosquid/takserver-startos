@@ -29,13 +29,13 @@ export const heapMb = { config: 192, messaging: 384, api: 512 } as const
 export const takMounts = () =>
   sdk.Mounts.of()
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: 'conf',
       mountpoint: '/opt/tak/conf',
       readonly: false,
     })
     .mountVolume({
-      volumeId: 'main',
+      volume: sdk.volumes.main,
       subpath: 'certs',
       mountpoint: '/opt/tak/certs/files',
       readonly: false,
@@ -59,7 +59,7 @@ export async function withTakTools<R>(
   secrets: string[] = [],
 ): Promise<R> {
   const mounts = takMounts().mountVolume({
-    volumeId: 'main',
+    volume: sdk.volumes.main,
     subpath: downloadsSubpath,
     mountpoint: '/downloads',
     readonly: false,
